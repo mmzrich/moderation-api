@@ -2,11 +2,12 @@ import asyncio
 import json
 import logging
 import random
+import signal
 from datetime import UTC, datetime
 from uuid import UUID
 
 import asyncpg
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from database import database_url
@@ -136,15 +137,24 @@ async def handle_with_retry(acquire, producer, message):
             return
 
 
-async def consume(acquire, producer, consumer):
-    async for message in consumer:
-        await handle_with_retry(acquire, producer, message)
-        partition = TopicPartition(message.topic, message.partition)
-        await consumer.commit({partition: message.offset + 1})
+async def consume(acquire, producer, consumer, stopping):
+    while not stopping.is_set():
+        batch = await consumer.getmany(timeout_ms=500, max_records=1)
+        for partition, messages in batch.items():
+            for message in messages:
+                if stopping.is_set():
+                    return
+                await handle_with_retry(acquire, producer, message)
+                await consumer.commit({partition: message.offset + 1})
 
 
 async def main():
-    while True:
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stopping.set)
+
+    while not stopping.is_set():
         try:
             async with (
                 asyncpg.create_pool(
@@ -163,10 +173,13 @@ async def main():
                     )
                 ) as consumer,
             ):
-                await consume(pool.acquire, producer, consumer)
+                await consume(pool.acquire, producer, consumer, stopping)
         except Exception:
             logger.exception("Worker stopped, restarting from committed offsets")
-            await asyncio.sleep(2)
+            try:
+                await asyncio.wait_for(stopping.wait(), timeout=2)
+            except TimeoutError:
+                continue
 
 
 if __name__ == "__main__":

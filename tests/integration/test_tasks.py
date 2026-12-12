@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -60,8 +61,9 @@ def acquire(connection):
 @pytest.fixture
 def consumer(message):
     mock = MagicMock()
-    mock.__aiter__.return_value = [message]
-    mock.commit = AsyncMock()
+    mock.stopping = asyncio.Event()
+    mock.getmany = AsyncMock(return_value={TopicPartition(TOPIC, 1): [message]})
+    mock.commit = AsyncMock(side_effect=lambda offsets: mock.stopping.set())
     return mock
 
 
@@ -136,7 +138,7 @@ async def test_success_and_duplicate(
     with patch.object(
         worker.ModerationService, "predict", side_effect=[*errors, True]
     ) as predict:
-        await worker.consume(acquire, producer, consumer)
+        await worker.consume(acquire, producer, consumer, consumer.stopping)
         await worker.handle_with_retry(acquire, producer, message)
     assert predict.call_count == failures + 1
     assert sleep.await_count == failures
@@ -165,7 +167,7 @@ async def test_failure(
     with patch.object(
         worker.ModerationService, "predict", side_effect=TimeoutError("timeout")
     ):
-        await worker.consume(acquire, producer, consumer)
+        await worker.consume(acquire, producer, consumer, consumer.stopping)
     assert sleep.await_count == attempts - 1
     producer.send_and_wait.assert_awaited_once()
     args, kwargs = producer.send_and_wait.await_args
@@ -193,7 +195,7 @@ async def test_dlq_unavailable(acquire, consumer, message, connection, item_id):
     producer = AsyncMock()
     producer.send_and_wait.side_effect = TimeoutError
     with pytest.raises(TimeoutError):
-        await worker.consume(acquire, producer, consumer)
+        await worker.consume(acquire, producer, consumer, consumer.stopping)
     consumer.commit.assert_not_awaited()
     assert (
         await connection.fetchval(
@@ -224,3 +226,17 @@ async def test_monitor_alert(connection, acquire, monkeypatch):
         "failed_last_hour": 1,
         "alert": True,
     }
+
+
+async def test_stop_during_prediction(acquire, consumer, message, api_client):
+    def predict(item):
+        consumer.stopping.set()
+        return True
+
+    consumer.commit = AsyncMock()
+    with patch.object(worker.ModerationService, "predict", side_effect=predict):
+        await worker.consume(acquire, AsyncMock(), consumer, consumer.stopping)
+    consumer.getmany.assert_awaited_once()
+    consumer.commit.assert_awaited_once_with({TopicPartition(TOPIC, 1): 10})
+    response = await api_client.get(f"/moderation_result/{message.task_id}")
+    assert response.json()["status"] == "completed"
