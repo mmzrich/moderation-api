@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -134,3 +135,17 @@ def test_simple_predict_business_error_returns_internal_server_error(
     assert response.json() == {"detail": "Internal server error"}
     assert "private business failure details" not in response.text
     items_repository.get_for_prediction.assert_awaited_once_with(10)
+
+
+def test_audit(client, items_repository, audit_path):
+    response = client.post("/simple_predict", json={"item_id": 10})
+    record = json.loads(audit_path.read_text())
+    assert record["endpoint"] == "/simple_predict"
+    assert record["item_id"] == 10
+    assert record["is_violation"] == response.json()
+    assert record["time"]
+
+
+def test_audit_error(client, items_repository, audit_path):
+    audit_path.mkdir()
+    assert client.post("/simple_predict", json={"item_id": 10}).status_code == 200

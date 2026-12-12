@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -195,3 +196,11 @@ def test_root_returns_greeting(client):
 
     assert response.status_code == 200
     assert response.json() == {"message": "Hello World"}
+
+
+def test_predict_audit(client, payload, audit_path):
+    response = client.post("/predict", json=payload)
+    record = json.loads(audit_path.read_text())
+    assert record["endpoint"] == "/predict"
+    assert record["item_id"] == payload["item_id"]
+    assert record["is_violation"] == response.json()

@@ -37,3 +37,10 @@ class SimplePredictionRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     item_id: int = Field(gt=0, le=2_147_483_647)
+
+
+class ModerationResult(BaseModel):
+    task_id: int
+    status: str
+    is_violation: bool | None
+    error_message: str | None

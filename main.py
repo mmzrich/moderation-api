@@ -41,8 +41,9 @@ def custom_openapi() -> dict:
     """Keep the documented validation status consistent with the handler."""
     if app.openapi_schema is None:
         schema = get_openapi(title=app.title, version=app.version, routes=app.routes)
-        for path in ("/predict", "/simple_predict"):
-            schema["paths"][path]["post"]["responses"].pop("422", None)
+        for methods in schema["paths"].values():
+            for operation in methods.values():
+                operation["responses"].pop("422", None)
         app.openapi_schema = schema
     return app.openapi_schema
 

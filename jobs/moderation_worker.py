@@ -1,0 +1,174 @@
+import asyncio
+import json
+import logging
+import random
+from datetime import UTC, datetime
+from uuid import UUID
+
+import asyncpg
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError
+
+from database import database_url
+from jobs.kafka import BROKERS, running
+from repositories.items import ItemsRepository
+from repositories.predictions import InMemoryPredictionRepository
+from repositories.tasks import TOPIC
+from services.moderation import ModerationService
+
+logger = logging.getLogger(__name__)
+MAX_ATTEMPTS = 3
+
+
+class TemporaryModerationError(Exception):
+    pass
+
+
+class PermanentModerationError(Exception):
+    pass
+
+
+class Event(BaseModel):
+    event_id: UUID
+    task_id: int = Field(strict=True, gt=0, le=2_147_483_647)
+    item_id: int = Field(strict=True, gt=0, le=2_147_483_647)
+    created_at: AwareDatetime
+
+
+def backoff_delay(attempt: int) -> float:
+    return min(0.5 * 2**attempt, 10) + random.uniform(0, 0.25)
+
+
+async def claim(connection, event_id):
+    return await connection.fetchval(
+        """
+        INSERT INTO processed_events (event_id) VALUES ($1)
+        ON CONFLICT DO NOTHING RETURNING event_id
+        """,
+        event_id,
+    )
+
+
+async def moderate(acquire, event):
+    try:
+        async with acquire() as connection, connection.transaction():
+            if not await claim(connection, event.event_id):
+                logger.info("Skipping duplicate %s", event.event_id)
+                return
+            item = await ItemsRepository(connection).get_for_prediction(event.item_id)
+            if item is None:
+                raise PermanentModerationError("Item not found")
+            service = ModerationService(InMemoryPredictionRepository())
+            result = service.predict(item)
+            updated = await connection.fetchval(
+                """
+                UPDATE moderation_results
+                SET status = 'completed', is_violation = $1, processed_at = now()
+                WHERE id = $2 AND item_id = $3 AND status = 'pending'
+                RETURNING id
+                """,
+                result,
+                event.task_id,
+                event.item_id,
+            )
+            if updated is None:
+                raise PermanentModerationError("No matching pending task")
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        raise TemporaryModerationError(str(exc) or type(exc).__name__) from exc
+
+
+async def send_failure(acquire, producer, message, event, error, attempts):
+    try:
+        original = json.loads(message.value)
+    except (ValueError, TypeError):
+        original = (message.value or b"").decode(errors="replace")
+    report = {
+        "original": original,
+        "error_type": type(error).__name__,
+        "error_message": str(error),
+        "attempts": attempts,
+        "time": datetime.now(UTC).isoformat(),
+        "topic": message.topic,
+        "partition": message.partition,
+        "offset": message.offset,
+    }
+    async with acquire() as connection, connection.transaction():
+        if event and not await claim(connection, event.event_id):
+            logger.info("Skipping duplicate %s", event.event_id)
+            return
+        if isinstance(original, dict):
+            task_id = original.get("task_id")
+            if type(task_id) is int and 0 < task_id <= 2_147_483_647:
+                await connection.execute(
+                    """
+                    UPDATE moderation_results
+                    SET status = 'failed', error_message = $1, processed_at = now()
+                    WHERE id = $2 AND status = 'pending'
+                    """,
+                    str(error),
+                    task_id,
+                )
+        await producer.send_and_wait(
+            TOPIC + ".dlq", json.dumps(report).encode(), key=message.key
+        )
+
+
+async def handle_with_retry(acquire, producer, message):
+    try:
+        event = Event.model_validate_json(message.value or b"")
+    except ValidationError as exc:
+        await send_failure(
+            acquire, producer, message, None, PermanentModerationError(str(exc)), 1
+        )
+        return
+
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            await moderate(acquire, event)
+            return
+        except TemporaryModerationError as exc:
+            if attempt + 1 == MAX_ATTEMPTS:
+                await send_failure(acquire, producer, message, event, exc, attempt + 1)
+                return
+            await asyncio.sleep(backoff_delay(attempt))
+        except PermanentModerationError as exc:
+            await send_failure(acquire, producer, message, event, exc, attempt + 1)
+            return
+
+
+async def consume(acquire, producer, consumer):
+    async for message in consumer:
+        await handle_with_retry(acquire, producer, message)
+        partition = TopicPartition(message.topic, message.partition)
+        await consumer.commit({partition: message.offset + 1})
+
+
+async def main():
+    while True:
+        try:
+            async with (
+                asyncpg.create_pool(
+                    database_url(), min_size=1, max_size=1, timeout=5, command_timeout=5
+                ) as pool,
+                running(
+                    AIOKafkaProducer(bootstrap_servers=BROKERS, acks="all")
+                ) as producer,
+                running(
+                    AIOKafkaConsumer(
+                        TOPIC,
+                        bootstrap_servers=BROKERS,
+                        group_id="moderation-worker",
+                        enable_auto_commit=False,
+                        auto_offset_reset="earliest",
+                    )
+                ) as consumer,
+            ):
+                await consume(pool.acquire, producer, consumer)
+        except Exception:
+            logger.exception("Worker stopped, restarting from committed offsets")
+            await asyncio.sleep(2)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())

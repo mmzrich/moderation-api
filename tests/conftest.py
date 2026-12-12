@@ -22,3 +22,10 @@ def client():
     with TestClient(app, raise_server_exceptions=False) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def audit_path(tmp_path, monkeypatch):
+    path = tmp_path / "predictions.jsonl"
+    monkeypatch.setattr("services.audit.AUDIT_PATH", path)
+    return path
