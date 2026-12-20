@@ -3,13 +3,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import asyncpg
+from fastapi import Request
+
+import metrics
 
 
 def database_url() -> str:
     return os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5435/hw")
 
 
-async def get_connection() -> AsyncIterator[asyncpg.Connection]:
+async def direct_connection() -> AsyncIterator[asyncpg.Connection]:
     connection = await asyncpg.connect(
         database_url(),
         timeout=5,
@@ -21,4 +24,20 @@ async def get_connection() -> AsyncIterator[asyncpg.Connection]:
         await connection.close()
 
 
-connect = asynccontextmanager(get_connection)
+connect = asynccontextmanager(direct_connection)
+
+
+@asynccontextmanager
+async def checkout(pool):
+    with metrics.db_wait.time():
+        connection = await pool.acquire(timeout=0.25)
+    try:
+        with metrics.db_busy.track_inprogress():
+            yield connection
+    finally:
+        await pool.release(connection)
+
+
+async def get_connection(request: Request):
+    async with checkout(request.app.state.pool) as connection:
+        yield connection

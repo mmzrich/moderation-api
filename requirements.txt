@@ -4,3 +4,5 @@ asyncpg==0.32.0
 psycopg2-binary==2.9.13
 yandex-pgmigrate==1.0.13
 aiokafka==0.15.0
+prometheus-client==0.22.1
+redis==5.2.1

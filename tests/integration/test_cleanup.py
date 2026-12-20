@@ -5,7 +5,7 @@ import pytest
 
 from jobs.outbox_cleanup import LOCK_ID, cleanup
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.integration]
 
 
 async def test_cleanup(connection):

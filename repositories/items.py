@@ -52,7 +52,7 @@ class ItemsRepository:
                 i.images_qty AS images_qty
             FROM items AS i
             JOIN users AS u ON u.id = i.seller_id
-            WHERE i.id = $1
+            WHERE i.id = $1 AND NOT i.is_closed
             """,
             item_id,
         )

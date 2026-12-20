@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -29,3 +31,18 @@ def audit_path(tmp_path, monkeypatch):
     path = tmp_path / "predictions.jsonl"
     monkeypatch.setattr("services.audit.AUDIT_PATH", path)
     return path
+
+
+@pytest.fixture(autouse=True)
+def redis_client(monkeypatch):
+    from services import cache, model
+
+    monkeypatch.setattr(model, "MODEL_DELAY_MIN_S", 0)
+    monkeypatch.setattr(model, "MODEL_DELAY_MAX_S", 0)
+    monkeypatch.setattr(model, "MODEL_FAILURE_RATE", 0)
+    monkeypatch.setattr(model, "MODEL_TIMEOUT_S", 3)
+    client = AsyncMock()
+    client.get.return_value = None
+    app.dependency_overrides[cache.get_cache] = lambda: client
+    yield client
+    app.dependency_overrides.pop(cache.get_cache, None)

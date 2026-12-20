@@ -1,18 +1,84 @@
 """HTTP application for advertisement moderation."""
 
+import asyncio
 import logging
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+import asyncpg
+from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from redis.exceptions import RedisError
 
+import metrics
+from database import checkout, database_url
 from routers.predict import router as prediction_router
+from services.cache import create_client
+from services.model import ModelError
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Advertisement Moderation API", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(app):
+    async with (
+        asyncpg.create_pool(
+            database_url(), min_size=0, max_size=10, command_timeout=2
+        ) as pool,
+        create_client() as redis,
+    ):
+        app.state.pool = pool
+        app.state.redis = redis
+        yield
+
+
+app = FastAPI(lifespan=lifespan, title="Advertisement Moderation API", version="1.0.0")
 app.include_router(prediction_router)
+app.middleware("http")(metrics.measure)
+
+
+@app.get("/metrics", include_in_schema=False)
+async def export_metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.get("/health/live")
+async def live():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+async def ready(request: Request):
+    try:
+        async with asyncio.timeout(0.5), checkout(request.app.state.pool) as db:
+            await db.fetchval("SELECT 1")
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError):
+        return JSONResponse(
+            status_code=503, content={"status": "unavailable", "dependency": "postgres"}
+        )
+    try:
+        await request.app.state.redis.ping()
+    except (RedisError, OSError):
+        return {"status": "degraded", "dependency": "redis"}
+    return {"status": "ok"}
+
+
+@app.exception_handler(ModelError)
+async def model_error(request, exc):
+    return JSONResponse(
+        status_code=503, content={"detail": "Model unavailable. Try /async_predict"}
+    )
+
+
+@app.exception_handler(TimeoutError)
+@app.exception_handler(ConnectionError)
+@app.exception_handler(asyncpg.PostgresConnectionError)
+@app.exception_handler(asyncpg.CannotConnectNowError)
+@app.exception_handler(asyncpg.TooManyConnectionsError)
+async def unavailable(request, exc):
+    return JSONResponse(status_code=503, content={"detail": "PostgreSQL unavailable"})
 
 
 @app.get("/")

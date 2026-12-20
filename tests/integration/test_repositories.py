@@ -3,7 +3,7 @@ import pytest
 
 from schemas.prediction import PredictionRequest
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.integration]
 
 
 async def test_user_create_and_get(users_repository):

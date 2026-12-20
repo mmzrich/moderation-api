@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import signal
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ from uuid import UUID
 
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from prometheus_client import Counter, Histogram, start_http_server
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
 from database import database_url
@@ -15,10 +17,26 @@ from jobs.kafka import BROKERS, running
 from repositories.items import ItemsRepository
 from repositories.predictions import InMemoryPredictionRepository
 from repositories.tasks import TOPIC
+from services import model
 from services.moderation import ModerationService
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
+messages_total = Counter("moderation_messages_total", "Message outcomes", ["status"])
+retries = Counter("moderation_retries_total", "Repeated attempts")
+dlq = Counter("moderation_dlq_total", "Messages published to DLQ")
+e2e = Histogram(
+    "moderation_task_e2e_seconds",
+    "Time from enqueue to final state",
+    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 15, 30, 60, 120, 300, 600),
+)
+for status in ("completed", "duplicate", "failed"):
+    messages_total.labels(status)
+
+
+def duplicate(event):
+    logger.info("Skipping duplicate %s", event.event_id)
+    messages_total.labels("duplicate").inc()
 
 
 class TemporaryModerationError(Exception):
@@ -52,21 +70,25 @@ async def claim(connection, event_id):
 
 async def moderate(acquire, event):
     try:
+        async with acquire() as connection:
+            if await connection.fetchval(
+                "SELECT 1 FROM processed_events WHERE event_id = $1", event.event_id
+            ):
+                return duplicate(event)
+            item = await ItemsRepository(connection).get_for_prediction(event.item_id)
+        if item is None:
+            raise PermanentModerationError("Item not found")
+        service = ModerationService(InMemoryPredictionRepository())
+        result = await model.predict(service, item)
         async with acquire() as connection, connection.transaction():
             if not await claim(connection, event.event_id):
-                logger.info("Skipping duplicate %s", event.event_id)
-                return
-            item = await ItemsRepository(connection).get_for_prediction(event.item_id)
-            if item is None:
-                raise PermanentModerationError("Item not found")
-            service = ModerationService(InMemoryPredictionRepository())
-            result = service.predict(item)
+                return duplicate(event)
             updated = await connection.fetchval(
                 """
                 UPDATE moderation_results
-                SET status = 'completed', is_violation = $1, processed_at = now()
+                SET status = 'completed', is_violation = $1, processed_at = clock_timestamp()
                 WHERE id = $2 AND item_id = $3 AND status = 'pending'
-                RETURNING id
+                RETURNING extract(epoch FROM processed_at - created_at)::float8
                 """,
                 result,
                 event.task_id,
@@ -74,7 +96,14 @@ async def moderate(acquire, event):
             )
             if updated is None:
                 raise PermanentModerationError("No matching pending task")
-    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        messages_total.labels("completed").inc()
+        e2e.observe(updated)
+    except (
+        model.ModelError,
+        OSError,
+        asyncpg.PostgresError,
+        asyncpg.InterfaceError,
+    ) as exc:
         raise TemporaryModerationError(str(exc) or type(exc).__name__) from exc
 
 
@@ -95,16 +124,17 @@ async def send_failure(acquire, producer, message, event, error, attempts):
     }
     async with acquire() as connection, connection.transaction():
         if event and not await claim(connection, event.event_id):
-            logger.info("Skipping duplicate %s", event.event_id)
-            return
+            return duplicate(event)
+        elapsed = None
         if isinstance(original, dict):
             task_id = original.get("task_id")
             if type(task_id) is int and 0 < task_id <= 2_147_483_647:
-                await connection.execute(
+                elapsed = await connection.fetchval(
                     """
                     UPDATE moderation_results
-                    SET status = 'failed', error_message = $1, processed_at = now()
+                    SET status = 'failed', error_message = $1, processed_at = clock_timestamp()
                     WHERE id = $2 AND status = 'pending'
+                    RETURNING extract(epoch FROM processed_at - created_at)::float8
                     """,
                     str(error),
                     task_id,
@@ -112,6 +142,10 @@ async def send_failure(acquire, producer, message, event, error, attempts):
         await producer.send_and_wait(
             TOPIC + ".dlq", json.dumps(report).encode(), key=message.key
         )
+        dlq.inc()
+    messages_total.labels("failed").inc()
+    if elapsed is not None:
+        e2e.observe(elapsed)
 
 
 async def handle_with_retry(acquire, producer, message):
@@ -132,6 +166,7 @@ async def handle_with_retry(acquire, producer, message):
                 await send_failure(acquire, producer, message, event, exc, attempt + 1)
                 return
             await asyncio.sleep(backoff_delay(attempt))
+            retries.inc()
         except PermanentModerationError as exc:
             await send_failure(acquire, producer, message, event, exc, attempt + 1)
             return
@@ -149,6 +184,7 @@ async def consume(acquire, producer, consumer, stopping):
 
 
 async def main():
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     stopping = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -173,7 +209,9 @@ async def main():
                     )
                 ) as consumer,
             ):
-                await consume(pool.acquire, producer, consumer, stopping)
+                await consume(
+                    lambda: pool.acquire(timeout=0.5), producer, consumer, stopping
+                )
         except Exception:
             logger.exception("Worker stopped, restarting from committed offsets")
             try:

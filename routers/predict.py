@@ -3,9 +3,9 @@
 from typing import Annotated
 
 import asyncpg
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request
 
-from database import get_connection
+from database import checkout, get_connection
 from repositories import tasks
 from repositories.items import ItemsRepository
 from repositories.predictions import InMemoryPredictionRepository
@@ -16,6 +16,7 @@ from schemas.prediction import (
     SimplePredictionRequest,
     ValidationErrorResponse,
 )
+from services import cache, model
 from services.audit import write_prediction
 from services.moderation import ModerationService
 
@@ -27,10 +28,24 @@ def get_moderation_service() -> ModerationService:
     return ModerationService(repository)
 
 
-def get_items_repository(
-    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
-) -> ItemsRepository:
-    return ItemsRepository(connection)
+class ItemReader:
+    def __init__(self, pool):
+        self.pool = pool
+
+    async def get_for_prediction(self, item_id):
+        async with checkout(self.pool) as db:
+            return await ItemsRepository(db).get_for_prediction(item_id)
+
+
+async def get_items_repository(request: Request):
+    return ItemReader(request.app.state.pool)
+
+
+async def run_model(service, item):
+    try:
+        return await model.predict(service, item)
+    except TimeoutError:
+        raise HTTPException(503, "Model timed out. Try /async_predict") from None
 
 
 @router.post(
@@ -40,6 +55,7 @@ def get_items_repository(
     description="Returns true if the seller is unverified and there are no images.",
     responses={
         400: {"model": ValidationErrorResponse, "description": "Invalid request"},
+        503: {"model": ErrorResponse, "description": "Dependency unavailable"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
@@ -48,7 +64,7 @@ async def predict(
     item: PredictionRequest,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
-    result = service.predict(item)
+    result = await run_model(service, item)
     background_tasks.add_task(write_prediction, item.item_id, result, "/predict")
     return result
 
@@ -60,19 +76,25 @@ async def predict(
     responses={
         400: {"model": ValidationErrorResponse, "description": "Invalid request"},
         404: {"model": ErrorResponse, "description": "Item not found"},
+        503: {"model": ErrorResponse, "description": "Dependency unavailable"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def simple_predict(
     background_tasks: BackgroundTasks,
     request: SimplePredictionRequest,
-    items: Annotated[ItemsRepository, Depends(get_items_repository)],
+    items: Annotated[ItemReader, Depends(get_items_repository)],
+    redis: Annotated[cache.Redis, Depends(cache.get_cache)],
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     item = await items.get_for_prediction(request.item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Item not found")
-    result = service.predict(item)
+    key = f"prediction:{item.item_id}:{int(item.is_verified_seller)}:{item.images_qty}"
+    result = await cache.lookup(redis, key)
+    if result is None:
+        result = await run_model(service, item)
+        await cache.store(redis, key, result)
     background_tasks.add_task(write_prediction, item.item_id, result, "/simple_predict")
     return result
 
@@ -98,3 +120,13 @@ async def moderation_result(
     if row is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return ModerationResult(**row)
+
+
+@router.post("/close", responses=task_errors)
+async def close(request: SimplePredictionRequest, connection: Connection):
+    item_id = await connection.fetchval(
+        "UPDATE items SET is_closed = TRUE WHERE id = $1 RETURNING id", request.item_id
+    )
+    if item_id is None:
+        raise HTTPException(404, "Item not found")
+    return {"item_id": item_id, "status": "closed"}

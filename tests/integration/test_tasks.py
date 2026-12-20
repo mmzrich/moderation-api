@@ -7,12 +7,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import asyncpg
 import pytest
 from aiokafka import TopicPartition
+from prometheus_client import REGISTRY
 
 from jobs import moderation_worker as worker
 from jobs.outbox_relay import publish_one
 from repositories.tasks import TOPIC, enqueue
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.integration]
 
 
 @pytest.fixture
@@ -133,6 +134,8 @@ async def test_relay(connection, item_id):
 async def test_success_and_duplicate(
     acquire, api_client, message, consumer, sleep, failures
 ):
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     producer = AsyncMock()
     errors = [TimeoutError("timeout")] * failures
     with patch.object(
@@ -140,6 +143,8 @@ async def test_success_and_duplicate(
     ) as predict:
         await worker.consume(acquire, producer, consumer, consumer.stopping)
         await worker.handle_with_retry(acquire, producer, message)
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == failures
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == 0
     assert predict.call_count == failures + 1
     assert sleep.await_count == failures
     producer.send_and_wait.assert_not_awaited()
@@ -163,11 +168,17 @@ async def test_failure(
         await connection.execute("DELETE FROM items WHERE id = $1", item_id)
     if reason == "invalid":
         message.value = json.dumps({"task_id": message.task_id}).encode()
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     producer = AsyncMock()
     with patch.object(
         worker.ModerationService, "predict", side_effect=TimeoutError("timeout")
     ):
         await worker.consume(acquire, producer, consumer, consumer.stopping)
+    assert (
+        REGISTRY.get_sample_value("moderation_retries_total") - retries == attempts - 1
+    )
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == 1
     assert sleep.await_count == attempts - 1
     producer.send_and_wait.assert_awaited_once()
     args, kwargs = producer.send_and_wait.await_args
@@ -240,3 +251,34 @@ async def test_stop_during_prediction(acquire, consumer, message, api_client):
     consumer.commit.assert_awaited_once_with({TopicPartition(TOPIC, 1): 10})
     response = await api_client.get(f"/moderation_result/{message.task_id}")
     assert response.json()["status"] == "completed"
+
+
+async def test_close_rejects_cached_item(api_client, item_id, redis_client):
+    body = {"item_id": item_id}
+    redis_client.get.return_value = b"1"
+    assert (await api_client.post("/simple_predict", json=body)).status_code == 200
+    assert (await api_client.post("/close", json=body)).status_code == 200
+    for path in ("/simple_predict", "/async_predict"):
+        assert (await api_client.post(path, json=body)).status_code == 404
+    redis_client.get.assert_awaited_once()
+
+
+async def test_relay_metrics(connection, item_id):
+    from jobs import outbox_relay as relay
+
+    await connection.execute(
+        "CREATE TEMP TABLE outbox (LIKE public.outbox INCLUDING ALL)"
+    )
+    await enqueue(connection, item_id)
+    await connection.execute(
+        "UPDATE outbox SET created_at = now() - interval '1 minute'"
+    )
+    await relay.update_metrics(connection)
+    before = REGISTRY.get_sample_value("outbox_unpublished")
+    age = REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds")
+    await relay.publish_one(connection, AsyncMock())
+    await relay.update_metrics(connection)
+    assert before - REGISTRY.get_sample_value("outbox_unpublished") == 1
+    assert (
+        age - REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds") == 60
+    )

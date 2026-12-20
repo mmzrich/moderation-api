@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from aiokafka import AIOKafkaProducer
+from prometheus_client import Gauge, start_http_server
 
 from database import connect
 from jobs.kafka import BROKERS, running
@@ -30,7 +31,39 @@ async def publish_one(connection, producer) -> bool:
         return True
 
 
+unpublished = Gauge("outbox_unpublished", "Unpublished events")
+oldest = Gauge("outbox_oldest_unpublished_age_seconds", "Oldest unpublished event age")
+
+
+async def update_metrics(db):
+    count, age = await db.fetchrow("""
+        SELECT count(*), coalesce(extract(epoch FROM now() - min(created_at)), 0)
+        FROM outbox WHERE published_at IS NULL
+    """)
+    unpublished.set(count)
+    oldest.set(age)
+
+
+async def monitor():
+    while True:
+        try:
+            async with connect() as db:
+                while True:
+                    await update_metrics(db)
+                    await asyncio.sleep(2)
+        except Exception:
+            logger.exception("Outbox metrics unavailable")
+            unpublished.set(float("nan"))
+            oldest.set(float("nan"))
+            await asyncio.sleep(2)
+
+
 async def main():
+    start_http_server(8002)
+    await asyncio.gather(monitor(), publish())
+
+
+async def publish():
     while True:
         producer = AIOKafkaProducer(bootstrap_servers=BROKERS, acks="all")
         try:

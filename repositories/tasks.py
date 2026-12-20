@@ -11,7 +11,7 @@ async def enqueue(connection: asyncpg.Connection, item_id: int) -> int | None:
         task = await connection.fetchrow(
             """
             INSERT INTO moderation_results (item_id)
-            SELECT id FROM items WHERE id = $1 FOR KEY SHARE
+            SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR SHARE
             RETURNING id, created_at
             """,
             item_id,
