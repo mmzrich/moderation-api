@@ -8,7 +8,7 @@ import database
 from main import app
 from repositories.items import ItemsRepository
 from repositories.users import UsersRepository
-from routers.predict import get_items_repository
+from routers.predict import get_items_repository, get_slots
 
 
 @pytest.fixture
@@ -52,6 +52,7 @@ async def api_client(connection):
     previous_overrides = app.dependency_overrides.copy()
     app.dependency_overrides[database.get_connection] = get_connection
     app.dependency_overrides[get_items_repository] = lambda: ItemsRepository(connection)
+    app.dependency_overrides[get_slots] = lambda: None
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://testserver"

@@ -19,6 +19,7 @@ from repositories.predictions import InMemoryPredictionRepository
 from repositories.tasks import TOPIC
 from services import model
 from services.moderation import ModerationService
+from tracing import configure_logging, trace, trace_id
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
@@ -96,6 +97,7 @@ async def moderate(acquire, event):
             )
             if updated is None:
                 raise PermanentModerationError("No matching pending task")
+        logger.info("Completed task %s, event %s", event.task_id, event.event_id)
         messages_total.labels("completed").inc()
         e2e.observe(updated)
     except (
@@ -140,8 +142,12 @@ async def send_failure(acquire, producer, message, event, error, attempts):
                     task_id,
                 )
         await producer.send_and_wait(
-            TOPIC + ".dlq", json.dumps(report).encode(), key=message.key
+            TOPIC + ".dlq",
+            json.dumps(report).encode(),
+            key=message.key,
+            headers=[("trace_id", trace_id.get().encode())] if trace_id.get() else [],
         )
+        logger.warning("Sent offset %s to DLQ: %s", message.offset, error)
         dlq.inc()
     messages_total.labels("failed").inc()
     if elapsed is not None:
@@ -179,8 +185,11 @@ async def consume(acquire, producer, consumer, stopping):
             for message in messages:
                 if stopping.is_set():
                     return
-                await handle_with_retry(acquire, producer, message)
-                await consumer.commit({partition: message.offset + 1})
+                headers = dict(message.headers or ())
+                request_id = (headers.get("trace_id") or b"").decode(errors="replace")
+                with trace(request_id):
+                    await handle_with_retry(acquire, producer, message)
+                    await consumer.commit({partition: message.offset + 1})
 
 
 async def main():
@@ -221,5 +230,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging("worker")
     asyncio.run(main())

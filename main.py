@@ -16,13 +16,16 @@ import metrics
 from database import checkout, database_url
 from routers.predict import router as prediction_router
 from services.cache import create_client
-from services.model import ModelError
+from services.model import ModelError, create_slots
+from tracing import configure_logging, trace
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app):
+    configure_logging("api")
+    app.state.model_slots = create_slots()
     async with (
         asyncpg.create_pool(
             database_url(), min_size=0, max_size=10, command_timeout=2
@@ -36,7 +39,16 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan, title="Advertisement Moderation API", version="1.0.0")
 app.include_router(prediction_router)
-app.middleware("http")(metrics.measure)
+
+
+@app.middleware("http")
+async def request_context(request, call_next):
+    with trace(request.headers.get("X-Request-ID")) as request_id:
+        request.state.trace_id = request_id
+        response = await metrics.measure(request, call_next)
+        response.headers["X-Request-ID"] = request_id
+        logger.info("%s %s %s", request.method, request.url.path, response.status_code)
+        return response
 
 
 @app.get("/metrics", include_in_schema=False)
@@ -99,8 +111,13 @@ async def validation_error_handler(
 
 @app.exception_handler(Exception)
 async def internal_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.exception("Unexpected error while processing %s", request.url.path)
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    with trace(request.state.trace_id) as request_id:
+        logger.exception("Unexpected error while processing %s", request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error"},
+            headers={"X-Request-ID": request_id},
+        )
 
 
 def custom_openapi() -> dict:

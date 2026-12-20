@@ -40,7 +40,9 @@ async def message(api_client, connection, item_id):
     assert row["key"] == str(item_id)
     assert row["topic"] == TOPIC
     assert row["published_at"] is None
+    assert row["trace_id"] == response.headers["X-Request-ID"]
     return SimpleNamespace(
+        headers=[("trace_id", row["trace_id"].encode())],
         topic=TOPIC,
         partition=1,
         offset=9,
@@ -126,7 +128,10 @@ async def test_relay(connection, item_id):
     row = await connection.fetchrow("SELECT * FROM outbox")
     assert row["published_at"]
     producer.send_and_wait.assert_awaited_once_with(
-        TOPIC, row["payload"].encode(), key=str(item_id).encode()
+        TOPIC,
+        row["payload"].encode(),
+        key=str(item_id).encode(),
+        headers=[("trace_id", row["trace_id"].encode())],
     )
 
 
@@ -184,6 +189,7 @@ async def test_failure(
     args, kwargs = producer.send_and_wait.await_args
     assert args[0] == TOPIC + ".dlq"
     assert kwargs["key"] == message.key
+    assert kwargs["headers"] == message.headers
     report = json.loads(args[1])
     assert report["original"] == json.loads(message.value)
     assert report["attempts"] == attempts
@@ -282,3 +288,35 @@ async def test_relay_metrics(connection, item_id):
     assert (
         age - REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds") == 60
     )
+
+
+async def test_trace_chain(connection, api_client, item_id, consumer, acquire):
+    from tracing import trace_id
+
+    await connection.execute(
+        "CREATE TEMP TABLE outbox (LIKE public.outbox INCLUDING ALL)"
+    )
+    response = await api_client.post(
+        "/async_predict",
+        json={"item_id": item_id},
+        headers={"X-Request-ID": "trace-42"},
+    )
+    assert response.headers["X-Request-ID"] == "trace-42"
+    assert await connection.fetchval("SELECT trace_id FROM outbox") == "trace-42"
+    producer = AsyncMock()
+    await publish_one(connection, producer)
+    args, kwargs = producer.send_and_wait.await_args
+    assert kwargs["headers"] == [("trace_id", b"trace-42")]
+    message = SimpleNamespace(
+        topic=args[0], value=args[1], partition=1, offset=0, **kwargs
+    )
+    consumer.getmany.return_value = {TopicPartition(TOPIC, 1): [message]}
+    seen = []
+    with patch.object(
+        worker.ModerationService,
+        "predict",
+        side_effect=lambda item: seen.append(trace_id.get()) or True,
+    ):
+        await worker.consume(acquire, producer, consumer, consumer.stopping)
+    assert seen == ["trace-42"]
+    assert trace_id.get() is None

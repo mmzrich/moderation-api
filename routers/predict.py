@@ -1,10 +1,13 @@
 """Prediction endpoint and its dependencies."""
 
+import asyncio
+import logging
 from typing import Annotated
 
 import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request
 
+import metrics
 from database import checkout, get_connection
 from repositories import tasks
 from repositories.items import ItemsRepository
@@ -41,11 +44,31 @@ async def get_items_repository(request: Request):
     return ItemReader(request.app.state.pool)
 
 
-async def run_model(service, item):
+async def get_slots(request: Request):
+    return request.app.state.model_slots
+
+
+Slots = Annotated[asyncio.Semaphore | None, Depends(get_slots)]
+
+
+async def run_model(service, item, slots):
+    if slots is not None:
+        try:
+            async with asyncio.timeout(model.MODEL_QUEUE_TIMEOUT_S):
+                await slots.acquire()
+        except TimeoutError:
+            metrics.model_rejected.inc()
+            raise HTTPException(
+                503, "Model busy. Try /async_predict", headers={"Retry-After": "1"}
+            ) from None
     try:
-        return await model.predict(service, item)
+        with metrics.model_in_flight.track_inprogress():
+            return await model.predict(service, item)
     except TimeoutError:
         raise HTTPException(503, "Model timed out. Try /async_predict") from None
+    finally:
+        if slots is not None:
+            slots.release()
 
 
 @router.post(
@@ -61,10 +84,11 @@ async def run_model(service, item):
 )
 async def predict(
     background_tasks: BackgroundTasks,
+    slots: Slots,
     item: PredictionRequest,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
-    result = await run_model(service, item)
+    result = await run_model(service, item, slots)
     background_tasks.add_task(write_prediction, item.item_id, result, "/predict")
     return result
 
@@ -82,6 +106,7 @@ async def predict(
 )
 async def simple_predict(
     background_tasks: BackgroundTasks,
+    slots: Slots,
     request: SimplePredictionRequest,
     items: Annotated[ItemReader, Depends(get_items_repository)],
     redis: Annotated[cache.Redis, Depends(cache.get_cache)],
@@ -93,7 +118,7 @@ async def simple_predict(
     key = f"prediction:{item.item_id}:{int(item.is_verified_seller)}:{item.images_qty}"
     result = await cache.lookup(redis, key)
     if result is None:
-        result = await run_model(service, item)
+        result = await run_model(service, item, slots)
         await cache.store(redis, key, result)
     background_tasks.add_task(write_prediction, item.item_id, result, "/simple_predict")
     return result
@@ -108,6 +133,7 @@ async def async_predict(request: SimplePredictionRequest, connection: Connection
     task_id = await tasks.enqueue(connection, request.item_id)
     if task_id is None:
         raise HTTPException(status_code=404, detail="Item not found")
+    logging.getLogger(__name__).info("Enqueued task %s", task_id)
     return {"task_id": task_id, "status": "pending"}
 
 

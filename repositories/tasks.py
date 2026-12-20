@@ -3,6 +3,8 @@ from uuid import uuid4
 
 import asyncpg
 
+from tracing import trace_id
+
 TOPIC = "moderation.requests"
 
 
@@ -27,11 +29,12 @@ async def enqueue(connection: asyncpg.Connection, item_id: int) -> int | None:
             "created_at": task["created_at"].isoformat(),
         }
         await connection.execute(
-            "INSERT INTO outbox (event_id, topic, key, payload) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO outbox (event_id, topic, key, payload, trace_id) VALUES ($1, $2, $3, $4, $5)",
             event_id,
             TOPIC,
             str(item_id),
             json.dumps(payload),
+            trace_id.get() or uuid4().hex,
         )
         return task["id"]
 

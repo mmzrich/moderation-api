@@ -65,3 +65,7 @@ async def measure(request, call_next):
         )
         requests.labels(method, path, str(status)).inc()
         duration.labels(method, path).observe(perf_counter() - start)
+
+
+model_in_flight = Gauge("model_in_flight", "Active synchronous model calls")
+model_rejected = Counter("model_rejected_total", "Model queue timeouts")
