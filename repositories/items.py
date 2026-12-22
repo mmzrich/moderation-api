@@ -1,6 +1,7 @@
 import asyncpg
 
 from schemas.prediction import PredictionRequest
+from settings import settings
 
 
 class ItemsRepository:
@@ -18,7 +19,7 @@ class ItemsRepository:
     ) -> int:
         return await self.connection.fetchval(
             """
-            INSERT INTO items (seller_id, name, description, category, images_qty)
+            INSERT INTO advertisements (seller_id, name, description, category, images_qty)
             VALUES ($1, $2, $3, $4, $5)
             RETURNING id
             """,
@@ -33,7 +34,7 @@ class ItemsRepository:
         return await self.connection.fetchrow(
             """
             SELECT id, seller_id, name, description, category, images_qty
-            FROM items
+            FROM advertisements
             WHERE id = $1
             """,
             item_id,
@@ -50,12 +51,47 @@ class ItemsRepository:
                 i.description AS description,
                 i.category AS category,
                 i.images_qty AS images_qty
-            FROM items AS i
+            FROM advertisements AS i
             JOIN users AS u ON u.id = i.seller_id
-            WHERE i.id = $1
+            WHERE i.id = $1 AND i.closed_at IS NULL
             """,
             item_id,
         )
         if row is None:
             return None
         return PredictionRequest(**dict(row))
+
+    async def close(self, item_id: int) -> bool:
+        async with self.connection.transaction():
+            # Lock the advertisement before touching its moderation results.
+            closed_id = await self.connection.fetchval(
+                """
+                UPDATE advertisements
+                SET closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP)
+                WHERE id = $1
+                RETURNING id
+                """,
+                item_id,
+            )
+            if closed_id is None:
+                return False
+            await self.connection.execute(
+                "DELETE FROM moderation_results WHERE item_id = $1",
+                item_id,
+            )
+        return True
+
+
+class ItemsReader:
+    """Acquire a pooled connection only when PostgreSQL work is required."""
+
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self.pool = pool
+
+    async def get_for_prediction(self, item_id: int) -> PredictionRequest | None:
+        async with self.pool.acquire(timeout=settings.db_timeout) as connection:
+            return await ItemsRepository(connection).get_for_prediction(item_id)
+
+    async def close(self, item_id: int) -> bool:
+        async with self.pool.acquire(timeout=settings.db_timeout) as connection:
+            return await ItemsRepository(connection).close(item_id)

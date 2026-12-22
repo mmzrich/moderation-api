@@ -1,0 +1,223 @@
+{
+  "captured_at_utc": "2026-12-22T09:11:33.389079+00:00",
+  "item_id": 1064999,
+  "task_id": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+  "trace_id": "3488c5971a4243418df6138924193e24",
+  "async_prediction": {
+    "accepted": {
+      "method": "POST",
+      "url": "http://127.0.0.1:8000/async_predict",
+      "request_body": {
+        "item_id": 1064999
+      },
+      "status": 202,
+      "headers": {
+        "date": "Tue, 22 Dec 2026 09:11:33 GMT",
+        "content-type": "application/json",
+        "x-trace-id": "3488c5971a4243418df6138924193e24"
+      },
+      "response_body": {
+        "task_id": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+        "status": "pending"
+      },
+      "latency_ms": 6.065
+    },
+    "kafka": {
+      "command": "docker compose exec -T redpanda rpk topic consume moderation.requests -p 1 -o 1 -n 1 -X brokers=redpanda:29092",
+      "record": {
+        "topic": "moderation.requests",
+        "key": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+        "value": "{\"item_id\": 1064999, \"task_id\": \"c9f4397a-bf4c-4bad-858b-93c44459792a\", \"event_id\": \"e25e153a-0608-4edf-8320-ad173923cf86\"}",
+        "headers": [
+          {
+            "key": "trace_id",
+            "value": "3488c5971a4243418df6138924193e24"
+          }
+        ],
+        "timestamp": 1797930693673,
+        "partition": 1,
+        "offset": 1
+      },
+      "payload": {
+        "item_id": 1064999,
+        "task_id": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+        "event_id": "e25e153a-0608-4edf-8320-ad173923cf86"
+      }
+    },
+    "completed": {
+      "method": "GET",
+      "url": "http://127.0.0.1:8000/moderation_result/c9f4397a-bf4c-4bad-858b-93c44459792a",
+      "request_body": null,
+      "status": 200,
+      "headers": {
+        "date": "Tue, 22 Dec 2026 09:11:33 GMT",
+        "content-type": "application/json",
+        "x-trace-id": "1811941b42b547a7a37991679ae72501"
+      },
+      "response_body": {
+        "task_id": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+        "item_id": 1064999,
+        "status": "completed",
+        "has_violations": false,
+        "error": null,
+        "created_at": "2026-12-22T09:11:33.528912Z",
+        "updated_at": "2026-12-22T09:11:33.810999Z"
+      },
+      "latency_ms": 3.946
+    },
+    "logs": {
+      "api": {
+        "source": "/private/tmp/moderation-final/api.log",
+        "entry": {
+          "time": "2026-12-22T09:11:33.426793+00:00",
+          "level": "INFO",
+          "process": "api",
+          "trace_id": "3488c5971a4243418df6138924193e24",
+          "event": "task_accepted",
+          "task_id": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+          "item_id": 1064999
+        }
+      },
+      "relay": {
+        "source": "/private/tmp/moderation-final/relay.log",
+        "entry": {
+          "time": "2026-12-22T09:11:33.677512+00:00",
+          "level": "INFO",
+          "process": "relay",
+          "trace_id": "3488c5971a4243418df6138924193e24",
+          "event": "Outbox event published",
+          "task_id": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+          "event_id": "e25e153a-0608-4edf-8320-ad173923cf86"
+        }
+      },
+      "worker": {
+        "source": "/private/tmp/moderation-final/worker.log",
+        "entry": {
+          "time": "2026-12-22T09:11:33.709182+00:00",
+          "level": "INFO",
+          "process": "worker",
+          "trace_id": "3488c5971a4243418df6138924193e24",
+          "event": "Moderation handled outcome=completed",
+          "partition": 1,
+          "offset": 1,
+          "task_id": "c9f4397a-bf4c-4bad-858b-93c44459792a",
+          "event_id": "e25e153a-0608-4edf-8320-ad173923cf86"
+        }
+      }
+    }
+  },
+  "cache": {
+    "redis_key": "moderation:prediction:v1:1064999",
+    "before_prediction": {
+      "commands": [
+        "docker compose exec -T redis redis-cli --json GET moderation:prediction:v1:1064999",
+        "docker compose exec -T redis redis-cli --json TTL moderation:prediction:v1:1064999"
+      ],
+      "value": null,
+      "ttl_seconds": -2
+    },
+    "cold_prediction": {
+      "method": "POST",
+      "url": "http://127.0.0.1:8000/simple_predict",
+      "request_body": {
+        "item_id": 1064999
+      },
+      "status": 200,
+      "headers": {
+        "date": "Tue, 22 Dec 2026 09:11:34 GMT",
+        "content-type": "application/json",
+        "x-trace-id": "1f7159ac61e8440da4b53cfd9480d7f3"
+      },
+      "response_body": false,
+      "latency_ms": 29.912
+    },
+    "after_cold_prediction": {
+      "commands": [
+        "docker compose exec -T redis redis-cli --json GET moderation:prediction:v1:1064999",
+        "docker compose exec -T redis redis-cli --json TTL moderation:prediction:v1:1064999"
+      ],
+      "value": "0",
+      "ttl_seconds": 120
+    },
+    "warm_prediction": {
+      "method": "POST",
+      "url": "http://127.0.0.1:8000/simple_predict",
+      "request_body": {
+        "item_id": 1064999
+      },
+      "status": 200,
+      "headers": {
+        "date": "Tue, 22 Dec 2026 09:11:34 GMT",
+        "content-type": "application/json",
+        "x-trace-id": "330511f2f507470a8a67606348482db0"
+      },
+      "response_body": false,
+      "latency_ms": 2.429
+    },
+    "after_warm_prediction": {
+      "commands": [
+        "docker compose exec -T redis redis-cli --json GET moderation:prediction:v1:1064999",
+        "docker compose exec -T redis redis-cli --json TTL moderation:prediction:v1:1064999"
+      ],
+      "value": "0",
+      "ttl_seconds": 119
+    }
+  },
+  "close": {
+    "response": {
+      "method": "POST",
+      "url": "http://127.0.0.1:8000/close",
+      "request_body": {
+        "item_id": 1064999
+      },
+      "status": 204,
+      "headers": {
+        "date": "Tue, 22 Dec 2026 09:11:34 GMT",
+        "content-type": "application/json",
+        "x-trace-id": "c18bd90769ac4d588233a045b0380e4a"
+      },
+      "response_body": null,
+      "latency_ms": 7.343
+    },
+    "redis_immediately_after_close": {
+      "commands": [
+        "docker compose exec -T redis redis-cli --json GET moderation:prediction:v1:1064999",
+        "docker compose exec -T redis redis-cli --json TTL moderation:prediction:v1:1064999"
+      ],
+      "value": null,
+      "ttl_seconds": -2
+    },
+    "moderation_result_after_close": {
+      "method": "GET",
+      "url": "http://127.0.0.1:8000/moderation_result/c9f4397a-bf4c-4bad-858b-93c44459792a",
+      "request_body": null,
+      "status": 404,
+      "headers": {
+        "date": "Tue, 22 Dec 2026 09:11:34 GMT",
+        "content-type": "application/json",
+        "x-trace-id": "3c380921b8924707b832fb312e478b16"
+      },
+      "response_body": {
+        "detail": "Task not found"
+      },
+      "latency_ms": 2.76
+    },
+    "simple_prediction_after_close": {
+      "method": "POST",
+      "url": "http://127.0.0.1:8000/simple_predict",
+      "request_body": {
+        "item_id": 1064999
+      },
+      "status": 404,
+      "headers": {
+        "date": "Tue, 22 Dec 2026 09:11:34 GMT",
+        "content-type": "application/json",
+        "x-trace-id": "4433ce82169747909faa9b0d4896b54a"
+      },
+      "response_body": {
+        "detail": "Item not found"
+      },
+      "latency_ms": 2.739
+    }
+  }
+}

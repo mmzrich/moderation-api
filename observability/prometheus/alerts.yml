@@ -1,0 +1,23 @@
+groups:
+  - name: simple-predict-slo
+    rules:
+      - record: moderation:simple_predict:availability_burn_rate_5m
+        expr: |
+          (sum(rate(http_requests_total{job="api",method="POST",route="/simple_predict",status=~"5.."}[5m])) or vector(0))
+          / sum(rate(http_requests_total{job="api",method="POST",route="/simple_predict",status=~"[25].."}[5m]))
+          / 0.001
+      - record: moderation:simple_predict:availability_burn_rate_1h
+        expr: |
+          (sum(rate(http_requests_total{job="api",method="POST",route="/simple_predict",status=~"5.."}[1h])) or vector(0))
+          / sum(rate(http_requests_total{job="api",method="POST",route="/simple_predict",status=~"[25].."}[1h]))
+          / 0.001
+      - alert: SimplePredictHighAvailabilityBurn
+        expr: |
+          moderation:simple_predict:availability_burn_rate_5m > 14.4
+          and moderation:simple_predict:availability_burn_rate_1h > 14.4
+        for: 30s
+        labels:
+          severity: page
+        annotations:
+          summary: "POST /simple_predict быстро расходует бюджет доступности"
+          description: "Burn rate > 14,4 в обоих окнах (5 минут и 1 час). Проверьте долю 503, таймауты модели и доступность PostgreSQL."
